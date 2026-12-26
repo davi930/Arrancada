@@ -1,0 +1,1562 @@
+--[[
+    AUTO FARM V2.16 - ARRANCADA 2X BY MIGUEL
+    Interface original mobile integrada
+    Fluxo: Queued -> Staging -> 201m -> Racing -> Finished
+    v2.1: TP resistente a correção de replicação (independe do ping)
+    v2.2: posição da fila salva automaticamente em Queued; botões manuais removidos
+    v2.7: pista direita fixa; ao ligar sentado no carro, teleporta pra vaga #1 da direita
+    v2.8: carro inteiro dentro do pad da vaga #1 (recuado da linha)
+    v2.9: farm pode ser ligado antes de entrar; ao sentar no carro, teleporta pra fila
+    v2.10: aba Evento com auto farm dos doces de Natal (workspace.SeasonalPickups)
+    v2.11: abas Status e Ajustes removidas; Anti-AFK fica sempre ligado
+    v2.12: sistema de key removido
+    v2.13: toast de boas-vindas ao executar; imagem de fundo do menu opcional
+    v2.14: branding by Miguel (header, footer, cor accent, versão)
+    v2.15: RaceDrive + RaceDriveFast(buffer) direto no carro; coleta de doces por
+           sobreposição ancorada + ProximityPrompt/ClickDetector; log de SeasonBalanceChanged
+    v2.16: auto doces agora teleporta o CARRO pros doces usando PivotTo + âncora
+           (mesmo sistema do retorno de corrida); ignora doce coletado via posição do
+           SeasonBalanceChanged; sem conflito com fila/corrida quando candyOn está ativo
+]]
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local VirtualUser = game:GetService("VirtualUser")
+local Stats = game:GetService("Stats")
+
+local LP = Players.LocalPlayer
+local PG = LP:WaitForChild("PlayerGui")
+local VS = RS:WaitForChild("VehicleSystem")
+local DragEvent = VS:WaitForChild("DragEvent")
+
+local genv = (getgenv and getgenv()) or _G
+
+if genv.ArrancadaFarmStop then
+    pcall(genv.ArrancadaFarmStop)
+end
+
+local conns = {}
+local function track(c)
+    conns[#conns + 1] = c
+    return c
+end
+
+local stopped = false
+local ON = false
+local holding = false
+local candyOn = false
+local candyBusy = false
+local savedCF = nil
+local lastTP = 0
+local lastFinish = 0
+local runs = 0
+local logs = {}
+local t0 = os.clock()
+local distName = "Distance201"
+
+local raceStatus
+local runsInfo
+local lastInfo
+local fpsLbl
+local pingLbl
+local playersLbl
+
+local function log(s)
+    logs[#logs + 1] = ("[%.1fs] %s"):format(os.clock() - t0, s)
+end
+
+local function setStatus(s)
+    if raceStatus then
+        raceStatus.Text = s
+    end
+    if runsInfo then
+        runsInfo.Text = tostring(runs)
+    end
+end
+
+----------------------------------------------------------------------
+-- CARRO, UUID E VELOCIDADE
+----------------------------------------------------------------------
+
+local function isUUID(s)
+    return type(s) == "string"
+        and #s == 36
+        and s:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
+end
+
+local function findCar()
+    local folder = workspace:FindFirstChild("Vehicles")
+    if not folder then return nil end
+
+    local uid = tostring(LP.UserId)
+
+    for _, c in ipairs(folder:GetChildren()) do
+        if tostring(c:GetAttribute("OwnerUserId")) == uid
+            or c.Name:find("_" .. uid .. "_", 1, true) then
+            return c
+        end
+    end
+
+    return nil
+end
+
+local function getVehicleId(car)
+    if not car then return nil end
+
+    for _, k in ipairs({"VehicleId", "VehicleID", "CarId", "CarID", "GUID", "Guid", "RaceId", "Id", "ID", "UUID"}) do
+        local v = car:GetAttribute(k)
+        if type(v) == "string" and #v > 0 then
+            return v
+        end
+    end
+
+    for _, v in pairs(car:GetAttributes()) do
+        if isUUID(v) then
+            return v
+        end
+    end
+
+    for _, d in ipairs(car:GetDescendants()) do
+        if d:IsA("StringValue") and isUUID(d.Value) then
+            return d.Value
+        end
+    end
+
+    return nil
+end
+
+local function zeroVel(car)
+    for _, p in ipairs(car:GetDescendants()) do
+        if p:IsA("BasePart") then
+            p.AssemblyLinearVelocity = Vector3.zero
+            p.AssemblyAngularVelocity = Vector3.zero
+        end
+    end
+end
+
+local function savePos(reason)
+    local car = findCar()
+
+    if car then
+        savedCF = car:GetPivot()
+        log("Posição salva (" .. reason .. "): " .. tostring(savedCF.Position))
+        return true
+    end
+
+    log("Carro não encontrado para salvar posição")
+    return false
+end
+
+----------------------------------------------------------------------
+-- ACELERADOR + ENVIO DIRETO DE REDE (RaceDrive / RaceDriveFast)
+----------------------------------------------------------------------
+
+local VIM
+pcall(function()
+    VIM = game:GetService("VirtualInputManager")
+end)
+
+local driveTick = 34
+
+local function fireDrive(accelerating)
+    local car = findCar()
+    if not car then return false end
+
+    local vid = getVehicleId(car)
+    if not vid then return false end
+
+    driveTick = (driveTick % 255) + 1
+
+    local sent = false
+
+    -- 1) RaceDrive (RemoteEvent com tabela)
+    local ev = car:FindFirstChild("RaceDrive")
+    if ev and ev.FireServer then
+        local ok = pcall(function()
+            ev:FireServer(vid, 1, {
+                Throttle = accelerating and 1 or 0,
+                Launch = false,
+                Tick = driveTick,
+                TCS = true,
+                Clutch = false,
+                ABS = true,
+                Brake = accelerating and 0 or 1,
+            })
+        end)
+        sent = sent or ok
+    end
+
+    -- 2) RaceDriveFast (buffer binário no mesmo formato do Cobalt)
+    local evFast = car:FindFirstChild("RaceDriveFast")
+    if evFast and evFast.FireServer and buffer and buffer.create then
+        local ok2 = pcall(function()
+            local bytes = {
+                accelerating and 0 or 1, -- byte 1: Brake
+                1,                        -- byte 2: TCS
+                1,                        -- byte 3: ABS
+                0,                        -- byte 4: Launch
+                0,                        -- byte 5: Clutch
+                accelerating and 1 or 0,  -- byte 6: Throttle
+                driveTick,                -- byte 7: Tick
+                0, 0, 0,                  -- bytes 8-10
+                255, 255,                 -- bytes 11-12
+                12                        -- byte 13
+            }
+            local b = buffer.create(#bytes)
+            for i = 1, #bytes do
+                buffer.writeu8(b, i - 1, bytes[i])
+            end
+            evFast:FireServer(vid, b)
+        end)
+        sent = sent or ok2
+    end
+
+    return sent
+end
+
+local function setThrottle(down)
+    if holding == down then return end
+    holding = down
+
+    if VIM then
+        local ok, err = pcall(function()
+            VIM:SendKeyEvent(down, Enum.KeyCode.W, false, game)
+        end)
+        if not ok then
+            log("Erro VIM: " .. tostring(err))
+        end
+    end
+
+    fireDrive(down)
+    if down then
+        task.spawn(function()
+            for _ = 1, 3 do
+                task.wait(0.03)
+                if holding then
+                    fireDrive(true)
+                end
+            end
+        end)
+    end
+
+    log(down and "ACELERADOR: segurando (RaceDrive)" or "ACELERADOR: solto")
+end
+
+task.spawn(function()
+    while not stopped and LP.Parent do
+        if ON and holding then
+            fireDrive(true)
+        end
+        task.wait(0.04)
+    end
+end)
+
+----------------------------------------------------------------------
+-- TELEPORTE DO CARRO (CORRIDA / FILA)
+----------------------------------------------------------------------
+
+local function teleportBack()
+    if not savedCF then return end
+
+    local car = findCar()
+    if not car then
+        log("TP: carro não encontrado")
+        return
+    end
+
+    lastTP = os.clock()
+
+    task.spawn(function()
+        local startT = os.clock()
+        local anchorPart = car.PrimaryPart
+            or car:FindFirstChildWhichIsA("BasePart", true)
+
+        if anchorPart then
+            anchorPart.Anchored = true
+        end
+
+        while os.clock() - startT < 2 do
+            local st = LP:GetAttribute("DragState")
+            if st then break end
+
+            local c = findCar()
+            if not c then break end
+
+            zeroVel(c)
+            c:PivotTo(savedCF)
+            RunService.Heartbeat:Wait()
+        end
+
+        local c = findCar()
+        local root = c and (c.PrimaryPart
+            or c:FindFirstChildWhichIsA("BasePart", true))
+
+        if root then
+            root.Anchored = false
+        end
+
+        log("TP mantido por ~2s")
+    end)
+end
+
+-- TP do carro pra um CFrame específico (usado pelos doces)
+local function teleportCarTo(targetCF, holdTime)
+    local car = findCar()
+    if not car then return false end
+
+    local anchorPart = car.PrimaryPart
+        or car:FindFirstChildWhichIsA("BasePart", true)
+
+    if anchorPart then
+        anchorPart.Anchored = true
+    end
+
+    local char = LP.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local seated = hum and hum.SeatPart and hum.SeatPart:IsDescendantOf(car)
+    local relOffset = (seated and hrp) and car:GetPivot():ToObjectSpace(hrp.CFrame) or nil
+
+    local startT = os.clock()
+    while os.clock() - startT < (holdTime or 0.35) do
+        if not candyOn or LP:GetAttribute("DragState") ~= nil then
+            break
+        end
+
+        local c = findCar()
+        if not c then break end
+
+        zeroVel(c)
+        c:PivotTo(targetCF)
+
+        if relOffset and hrp and hrp.Parent then
+            pcall(function()
+                hrp.CFrame = targetCF * relOffset
+            end)
+        end
+
+        RunService.Heartbeat:Wait()
+    end
+
+    local c = findCar()
+    local root = c and (c.PrimaryPart
+        or c:FindFirstChildWhichIsA("BasePart", true))
+
+    if root then
+        root.Anchored = false
+    end
+
+    return true
+end
+
+local QUEUE_SLOT_RIGHT = Vector3.new(26.521677017211914, 0.2200002670288086, 17.7630615234375)
+local QUEUE_BACK = 1
+
+local function queueCF(car)
+    local bbCF, size = car:GetBoundingBox()
+    local offset = bbCF.Position - car:GetPivot().Position
+    local halfLen = math.max(size.X, size.Z) / 2
+    local center = Vector3.new(
+        QUEUE_SLOT_RIGHT.X,
+        QUEUE_SLOT_RIGHT.Y + size.Y / 2,
+        QUEUE_SLOT_RIGHT.Z + halfLen + QUEUE_BACK
+    )
+    local pivotPos = center - offset
+
+    return CFrame.lookAt(pivotPos, pivotPos + Vector3.new(0, 0, -1))
+end
+
+local function saveQueue(reason)
+    local car = findCar()
+    if not car then
+        log("Carro não encontrado pra salvar fila")
+        return false
+    end
+
+    savedCF = queueCF(car)
+    log("Fila direita salva (" .. reason .. "): " .. tostring(savedCF.Position))
+    return true
+end
+
+local armedQueue = false
+
+local function tryArmedQueue()
+    if not (ON and armedQueue) then return end
+    if candyOn then return end
+
+    local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+    if not (hum and hum.SeatPart and findCar()) then return end
+
+    armedQueue = false
+
+    if saveQueue("entrou no carro") and LP:GetAttribute("DragState") == nil then
+        teleportBack()
+    end
+end
+
+----------------------------------------------------------------------
+-- LOG SERIALIZER
+----------------------------------------------------------------------
+
+local function ser(v, d)
+    d = d or 0
+
+    local t = typeof(v)
+
+    if t == "string" then
+        return '"' .. v .. '"'
+    end
+
+    if t ~= "table" then
+        return tostring(v)
+    end
+
+    if d > 2 then
+        return "{...}"
+    end
+
+    local p, n = {}, 0
+
+    for k, x in pairs(v) do
+        n += 1
+
+        if n > 12 then
+            p[#p + 1] = "..."
+            break
+        end
+
+        p[#p + 1] = "[" .. tostring(k) .. "]=" .. ser(x, d + 1)
+    end
+
+    return "{" .. table.concat(p, ", ") .. "}"
+end
+
+----------------------------------------------------------------------
+-- INTERFACE
+----------------------------------------------------------------------
+
+local Theme = {
+    Bg = Color3.fromRGB(15, 16, 22),
+    Panel = Color3.fromRGB(22, 24, 32),
+    Element = Color3.fromRGB(32, 35, 46),
+    Stroke = Color3.fromRGB(48, 52, 66),
+    Text = Color3.fromRGB(240, 242, 248),
+    Muted = Color3.fromRGB(140, 146, 162),
+    Accent = Color3.fromRGB(139, 92, 246),
+}
+
+local function make(class, props, parent)
+    local i = Instance.new(class)
+
+    for k, v in pairs(props) do
+        i[k] = v
+    end
+
+    i.Parent = parent
+    return i
+end
+
+local function round(inst, r)
+    return make("UICorner", {
+        CornerRadius = UDim.new(0, r)
+    }, inst)
+end
+
+local function outline(inst, c, t)
+    return make("UIStroke", {
+        Color = c or Theme.Stroke,
+        Thickness = t or 1
+    }, inst)
+end
+
+local function tween(inst, t, props)
+    TweenService:Create(
+        inst,
+        TweenInfo.new(t, Enum.EasingStyle.Quad),
+        props
+    ):Play()
+end
+
+local function isPress(i)
+    return i.UserInputType == Enum.UserInputType.Touch
+        or i.UserInputType == Enum.UserInputType.MouseButton1
+end
+
+local function isMove(i)
+    return i.UserInputType == Enum.UserInputType.Touch
+        or i.UserInputType == Enum.UserInputType.MouseMovement
+end
+
+local old = PG:FindFirstChild("MenuMobile")
+if old then old:Destroy() end
+
+local Gui = make("ScreenGui", {
+    Name = "MenuMobile",
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    DisplayOrder = 999,
+}, nil)
+
+local parentOK = false
+
+if gethui then
+    parentOK = pcall(function()
+        Gui.Parent = gethui()
+    end)
+end
+
+if not parentOK or not Gui.Parent then
+    if not pcall(function()
+        Gui.Parent = game:GetService("CoreGui")
+    end) then
+        Gui.Parent = PG
+    end
+end
+
+local W, H = 330, 290
+
+local Main = make("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.new(0.5, 0, 0.5, 0),
+    Size = UDim2.fromOffset(W, H),
+    BackgroundColor3 = Theme.Bg,
+    BorderSizePixel = 0,
+    ClipsDescendants = true,
+}, Gui)
+
+round(Main, 14)
+outline(Main)
+
+local BG_IMAGE = ""
+
+if BG_IMAGE ~= "" then
+    make("ImageLabel", {
+        Image = BG_IMAGE,
+        BackgroundTransparency = 1,
+        Size = UDim2.fromScale(1, 1),
+        ImageTransparency = 0.75,
+        ScaleType = Enum.ScaleType.Crop,
+    }, Main)
+end
+
+local Scale = make("UIScale", {}, Main)
+
+local function fit()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+
+    local vp = cam.ViewportSize
+
+    Scale.Scale = math.clamp(
+        math.min(vp.X / (W + 40), vp.Y / (H + 40)),
+        0.6,
+        1.2
+    )
+end
+
+fit()
+
+local Header = make("Frame", {
+    Size = UDim2.new(1, 0, 0, 44),
+    BackgroundColor3 = Theme.Panel,
+    BorderSizePixel = 0,
+}, Main)
+
+make("TextLabel", {
+    Text = "ARRANCADA 2X",
+    Font = Enum.Font.GothamBold,
+    TextSize = 16,
+    TextColor3 = Theme.Text,
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(16, 4),
+    Size = UDim2.new(0.6, 0, 0, 20),
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, Header)
+
+make("TextLabel", {
+    Text = "by Miguel  ·  v2.16",
+    Font = Enum.Font.GothamMedium,
+    TextSize = 11,
+    TextColor3 = Theme.Muted,
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(16, 22),
+    Size = UDim2.new(0.6, 0, 0, 16),
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, Header)
+
+make("Frame", {
+    Position = UDim2.new(0, 0, 1, -2),
+    Size = UDim2.new(1, 0, 0, 2),
+    BackgroundColor3 = Theme.Accent,
+    BorderSizePixel = 0,
+    BackgroundTransparency = 0.5,
+}, Header)
+
+local function makeDraggable(handle, target)
+    local dragging, startInput, startPos
+
+    track(handle.InputBegan:Connect(function(input)
+        if isPress(input) then
+            dragging = true
+            startInput = input.Position
+            startPos = target.Position
+        end
+    end))
+
+    track(UIS.InputChanged:Connect(function(input)
+        if dragging and isMove(input) then
+            local d = input.Position - startInput
+
+            target.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + d.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + d.Y
+            )
+        end
+    end))
+
+    track(UIS.InputEnded:Connect(function(input)
+        if isPress(input) then
+            dragging = false
+        end
+    end))
+end
+
+makeDraggable(Header, Main)
+
+local CloseBtn = make("TextButton", {
+    Text = "×",
+    Font = Enum.Font.GothamBold,
+    TextSize = 22,
+    TextColor3 = Theme.Muted,
+    BackgroundColor3 = Theme.Element,
+    Size = UDim2.fromOffset(32, 32),
+    Position = UDim2.new(1, -40, 0.5, -16),
+    AutoButtonColor = false,
+    BorderSizePixel = 0,
+}, Header)
+
+round(CloseBtn, 8)
+
+track(CloseBtn.MouseButton1Click:Connect(function()
+    Main.Visible = false
+end))
+
+local TabBar = make("Frame", {
+    Position = UDim2.fromOffset(0, 44),
+    Size = UDim2.new(1, 0, 0, 40),
+    BackgroundTransparency = 1,
+}, Main)
+
+make("UIListLayout", {
+    FillDirection = Enum.FillDirection.Horizontal,
+    Padding = UDim.new(0, 6),
+    VerticalAlignment = Enum.VerticalAlignment.Center,
+}, TabBar)
+
+make("UIPadding", {
+    PaddingLeft = UDim.new(0, 10),
+    PaddingRight = UDim.new(0, 10),
+}, TabBar)
+
+local Pages, TabBtns = {}, {}
+
+local function selectTab(name)
+    for n, p in pairs(Pages) do
+        p.Visible = n == name
+    end
+
+    for n, b in pairs(TabBtns) do
+        local on = n == name
+
+        tween(b, 0.15, {
+            BackgroundColor3 = on and Theme.Accent or Theme.Element,
+            TextColor3 = on and Color3.new(1, 1, 1) or Theme.Muted,
+        })
+    end
+end
+
+local function newTab(name)
+    local page = make("ScrollingFrame", {
+        Position = UDim2.fromOffset(0, 88),
+        Size = UDim2.new(1, 0, 1, -110),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 3,
+        ScrollBarImageColor3 = Theme.Stroke,
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        CanvasSize = UDim2.new(),
+        Visible = false,
+    }, Main)
+
+    make("UIListLayout", {
+        Padding = UDim.new(0, 8),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, page)
+
+    make("UIPadding", {
+        PaddingTop = UDim.new(0, 4),
+        PaddingBottom = UDim.new(0, 12),
+        PaddingLeft = UDim.new(0, 12),
+        PaddingRight = UDim.new(0, 12),
+    }, page)
+
+    local btn = make("TextButton", {
+        Text = name,
+        Font = Enum.Font.GothamMedium,
+        TextSize = 13,
+        TextColor3 = Theme.Muted,
+        BackgroundColor3 = Theme.Element,
+        Size = UDim2.new(1 / 2, -4, 0, 30),
+        AutoButtonColor = false,
+        BorderSizePixel = 0,
+    }, TabBar)
+
+    round(btn, 8)
+
+    Pages[name] = page
+    TabBtns[name] = btn
+
+    track(btn.MouseButton1Click:Connect(function()
+        selectTab(name)
+    end))
+
+    return page
+end
+
+local order = setmetatable({}, {__mode = "k"})
+
+local function nextOrder(p)
+    order[p] = (order[p] or 0) + 1
+    return order[p]
+end
+
+local function row(page, h)
+    local f = make("Frame", {
+        Size = UDim2.new(1, 0, 0, h),
+        BackgroundColor3 = Theme.Element,
+        BorderSizePixel = 0,
+        LayoutOrder = nextOrder(page),
+    }, page)
+
+    round(f, 10)
+    return f
+end
+
+local function label(parent, text, pos, size, color, font, align)
+    return make("TextLabel", {
+        Text = text,
+        Font = font or Enum.Font.GothamMedium,
+        TextSize = 13,
+        TextColor3 = color or Theme.Text,
+        BackgroundTransparency = 1,
+        Position = pos,
+        Size = size,
+        TextXAlignment = align or Enum.TextXAlignment.Left,
+    }, parent)
+end
+
+local function addToggle(page, text, default, callback)
+    local r = row(page, 46)
+
+    label(r, text, UDim2.fromOffset(14, 0),
+        UDim2.new(1, -80, 1, 0))
+
+    local pill = make("TextButton", {
+        Text = "",
+        Size = UDim2.fromOffset(46, 24),
+        Position = UDim2.new(1, -60, 0.5, -12),
+        BackgroundColor3 = default and Theme.Accent or Theme.Stroke,
+        AutoButtonColor = false,
+        BorderSizePixel = 0,
+    }, r)
+
+    round(pill, 12)
+
+    local knob = make("Frame", {
+        Size = UDim2.fromOffset(18, 18),
+        Position = default
+            and UDim2.fromOffset(25, 3)
+            or UDim2.fromOffset(3, 3),
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BorderSizePixel = 0,
+    }, pill)
+
+    round(knob, 9)
+
+    local state = default
+
+    track(pill.MouseButton1Click:Connect(function()
+        state = not state
+
+        tween(pill, 0.15, {
+            BackgroundColor3 = state and Theme.Accent or Theme.Stroke
+        })
+
+        tween(knob, 0.15, {
+            Position = state
+                and UDim2.fromOffset(25, 3)
+                or UDim2.fromOffset(3, 3)
+        })
+
+        pcall(callback, state)
+    end))
+
+    pcall(callback, default)
+end
+
+local function addButton(page, text, callback)
+    local b = make("TextButton", {
+        Text = text,
+        Font = Enum.Font.GothamBold,
+        TextSize = 13,
+        TextColor3 = Color3.new(1, 1, 1),
+        BackgroundColor3 = Theme.Accent,
+        Size = UDim2.new(1, 0, 0, 44),
+        AutoButtonColor = false,
+        BorderSizePixel = 0,
+        LayoutOrder = nextOrder(page),
+    }, page)
+
+    round(b, 10)
+
+    track(b.MouseButton1Click:Connect(function()
+        tween(b, 0.08, {BackgroundTransparency = 0.3})
+
+        task.delay(0.1, function()
+            if b.Parent then
+                tween(b, 0.15, {BackgroundTransparency = 0})
+            end
+        end)
+
+        pcall(callback)
+    end))
+end
+
+local function addSlider(page, text, min, max, default, callback)
+    local r = row(page, 62)
+
+    label(r, text, UDim2.fromOffset(14, 8),
+        UDim2.new(1, -90, 0, 20))
+
+    local val = label(r, "", UDim2.new(1, -74, 0, 8),
+        UDim2.fromOffset(60, 20), Theme.Accent,
+        Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+
+    local bar = make("Frame", {
+        Position = UDim2.new(0, 14, 0, 40),
+        Size = UDim2.new(1, -28, 0, 8),
+        BackgroundColor3 = Theme.Stroke,
+        BorderSizePixel = 0,
+    }, r)
+
+    round(bar, 4)
+
+    local fill = make("Frame", {
+        Size = UDim2.new(0, 0, 1, 0),
+        BackgroundColor3 = Theme.Accent,
+        BorderSizePixel = 0,
+    }, bar)
+
+    round(fill, 4)
+
+    local knob = make("Frame", {
+        Size = UDim2.fromOffset(20, 20),
+        Position = UDim2.new(0, -10, 0.5, -10),
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BorderSizePixel = 0,
+    }, bar)
+
+    round(knob, 10)
+
+    local hit = make("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, 0, 0.5, -18),
+        Size = UDim2.new(1, 0, 0, 36),
+    }, bar)
+
+    local function set(v)
+        v = math.clamp(math.floor(v + 0.5), min, max)
+
+        local a = (v - min) / (max - min)
+
+        fill.Size = UDim2.new(a, 0, 1, 0)
+        knob.Position = UDim2.new(a, -10, 0.5, -10)
+        val.Text = tostring(v)
+
+        pcall(callback, v)
+    end
+
+    local function fromInput(i)
+        local a = (i.Position.X - bar.AbsolutePosition.X)
+            / bar.AbsoluteSize.X
+
+        set(min + (max - min) * math.clamp(a, 0, 1))
+    end
+
+    local sliding = false
+
+    track(hit.InputBegan:Connect(function(i)
+        if isPress(i) then
+            sliding = true
+            fromInput(i)
+        end
+    end))
+
+    track(UIS.InputChanged:Connect(function(i)
+        if sliding and isMove(i) then
+            fromInput(i)
+        end
+    end))
+
+    track(UIS.InputEnded:Connect(function(i)
+        if isPress(i) then
+            sliding = false
+        end
+    end))
+
+    set(default)
+end
+
+local function addInfo(page, text)
+    local r = row(page, 40)
+
+    label(r, text, UDim2.fromOffset(14, 0),
+        UDim2.new(0.5, 0, 1, 0), Theme.Muted)
+
+    return label(r, "-", UDim2.new(0.5, 0, 0, 0),
+        UDim2.new(0.5, -14, 1, 0), Theme.Text,
+        Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+end
+
+----------------------------------------------------------------------
+-- PÁGINAS
+----------------------------------------------------------------------
+
+local Home = newTab("Corrida")
+local Evento = newTab("Evento")
+
+raceStatus = addInfo(Home, "Status")
+raceStatus.Text = "Parado"
+
+runsInfo = addInfo(Home, "Corridas")
+runsInfo.Text = "0"
+
+lastInfo = addInfo(Home, "Último tempo")
+lastInfo.Text = "-"
+
+----------------------------------------------------------------------
+-- FOOTER
+----------------------------------------------------------------------
+
+local Footer = make("Frame", {
+    Position = UDim2.new(0, 0, 1, -22),
+    Size = UDim2.new(1, 0, 0, 22),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+}, Main)
+
+make("TextLabel", {
+    Text = "Arrancada 2X v2.16  ·  by Miguel",
+    Font = Enum.Font.GothamMedium,
+    TextSize = 11,
+    TextColor3 = Theme.Muted,
+    BackgroundTransparency = 1,
+    Size = UDim2.fromScale(1, 1),
+    TextXAlignment = Enum.TextXAlignment.Center,
+}, Footer)
+
+----------------------------------------------------------------------
+-- ANTI-AFK
+----------------------------------------------------------------------
+
+local antiAFK = true
+
+track(LP.Idled:Connect(function()
+    if antiAFK then
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end
+end))
+
+----------------------------------------------------------------------
+-- EVENTOS DA CORRIDA
+----------------------------------------------------------------------
+
+local lastKind = nil
+
+track(DragEvent.OnClientEvent:Connect(function(kind, data)
+    if kind ~= "Queue" or lastKind ~= "Queue" then
+        local s = ser(data)
+
+        if #s > 300 then
+            s = s:sub(1, 300) .. "..."
+        end
+
+        log("DragEvent " .. tostring(kind) .. " " .. s)
+    end
+
+    lastKind = kind
+
+    if kind == "RunFinished" and type(data) == "table" then
+        if type(data.elapsed) == "number" then
+            lastInfo.Text = string.format("%.3f s", data.elapsed)
+        end
+
+        if data.isPlayer then
+            log("RESULTADO status=" .. tostring(data.status)
+                .. " total=" .. tostring(data.total))
+        end
+    end
+end))
+
+----------------------------------------------------------------------
+-- ESTADO DO JOGO
+----------------------------------------------------------------------
+
+local function onDragState()
+    local st = LP:GetAttribute("DragState")
+
+    log("DragState = " .. tostring(st))
+
+    setStatus("Estado: " .. tostring(st))
+
+    if st == "Queued" then
+        saveQueue("Queued")
+    end
+
+    if not ON then return end
+
+    if st == "Racing" then
+        setThrottle(true)
+    else
+        setThrottle(false)
+    end
+
+    if st == nil then
+        lastFinish = os.clock()
+        runs += 1
+
+        if runsInfo then
+            runsInfo.Text = tostring(runs)
+        end
+    end
+end
+
+track(LP:GetAttributeChangedSignal("DragState"):Connect(onDragState))
+
+----------------------------------------------------------------------
+-- SELETOR DE DISTÂNCIA
+----------------------------------------------------------------------
+
+local function visibleChain(o)
+    local cur = o
+
+    while cur and cur ~= PG do
+        if cur:IsA("GuiObject") and not cur.Visible then
+            return false
+        end
+
+        if cur:IsA("ScreenGui") and not cur.Enabled then
+            return false
+        end
+
+        cur = cur.Parent
+    end
+
+    return true
+end
+
+local function pressButton(b)
+    local done = false
+
+    if typeof(firesignal) == "function" then
+        pcall(function()
+            firesignal(b.MouseButton1Click)
+            done = true
+        end)
+
+        pcall(function()
+            firesignal(b.Activated)
+            done = true
+        end)
+    end
+
+    if not done and getconnections then
+        pcall(function()
+            for _, c in ipairs(getconnections(b.MouseButton1Click)) do
+                c:Fire()
+                done = true
+            end
+
+            for _, c in ipairs(getconnections(b.Activated)) do
+                c:Fire()
+                done = true
+            end
+        end)
+    end
+
+    return done
+end
+
+local lastClick = 0
+
+task.spawn(function()
+    while not stopped and Gui.Parent do
+        task.wait(0.5)
+
+        if ON and not candyOn then
+            local ui = PG:FindFirstChild("RaceDistanceUI")
+            local b = ui and ui:FindFirstChild(distName, true)
+
+            if b and b:IsA("GuiButton")
+                and visibleChain(b)
+                and b.AbsoluteSize.X > 0
+                and os.clock() - lastClick > 3 then
+
+                lastClick = os.clock()
+                log("Clicando " .. distName .. ": " .. tostring(pressButton(b)))
+            end
+        end
+    end
+end)
+
+----------------------------------------------------------------------
+-- RETORNO À LARGADA
+----------------------------------------------------------------------
+
+task.spawn(function()
+    while not stopped and Gui.Parent do
+        task.wait(1)
+
+        if ON and savedCF and not candyOn then
+            local st = LP:GetAttribute("DragState")
+            local idle = st == nil
+
+            if idle
+                and os.clock() - lastFinish > 3
+                and os.clock() - lastTP > 10 then
+
+                teleportBack()
+            end
+        end
+
+        tryArmedQueue()
+
+        if not candyOn then
+            setStatus(ON and "Farm ativo" or "Parado")
+        end
+    end
+end)
+
+----------------------------------------------------------------------
+-- EVENTO: DOCES DE NATAL (COM CARRO - CORRIGIDO)
+----------------------------------------------------------------------
+
+local candyIgnored = setmetatable({}, {__mode = "k"})
+local candyVisits = setmetatable({}, {__mode = "k"})
+local candyCollected = 0
+
+local candyInfo = addInfo(Evento, "Doces no mapa")
+candyInfo.Text = "-"
+
+local candyCountInfo = addInfo(Evento, "Coletados (+125)")
+candyCountInfo.Text = "0"
+
+local function getCandyPart(c)
+    if c:IsA("BasePart") then
+        return c
+    end
+    if c:IsA("Model") then
+        return c.PrimaryPart or c:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function tryFirePrompts(c)
+    for _, d in ipairs(c:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then
+            pcall(function()
+                if fireproximityprompt then
+                    fireproximityprompt(d)
+                elseif typeof(firesignal) == "function" then
+                    firesignal(d.Triggered)
+                end
+            end)
+        elseif d:IsA("ClickDetector") then
+            pcall(function()
+                if fireclickdetector then
+                    fireclickdetector(d)
+                end
+            end)
+        end
+    end
+end
+
+local function candyNearestAt(pos)
+    local folder = workspace:FindFirstChild("SeasonalPickups")
+    if not folder then return nil end
+
+    local best, bestD = nil, math.huge
+
+    for _, c in ipairs(folder:GetChildren()) do
+        local part = getCandyPart(c)
+        if part and not candyIgnored[c] then
+            local d = (part.Position - pos).Magnitude
+            if d < bestD then
+                best, bestD = c, d
+            end
+        end
+    end
+
+    return best
+end
+
+-- Escuta SeasonBalanceChanged (Incoming) para confirmar coleta e ignorar doce pela posição
+pcall(function()
+    local balEv = VS:FindFirstChild("SeasonBalanceChanged")
+    if balEv and balEv.OnClientEvent then
+        track(balEv.OnClientEvent:Connect(function(season, balance, delta, pos)
+            if type(delta) == "number" and delta > 0 then
+                candyCollected += 1
+                candyCountInfo.Text = tostring(candyCollected)
+                log(("Doce coletado: +%d (saldo %s = %s)"):format(delta, tostring(season), tostring(balance)))
+
+                if typeof(pos) == "Vector3" then
+                    local folder = workspace:FindFirstChild("SeasonalPickups")
+                    if folder then
+                        local best, bestD = nil, 18
+                        for _, c in ipairs(folder:GetChildren()) do
+                            local part = getCandyPart(c)
+                            if part then
+                                local d = (part.Position - pos).Magnitude
+                                if d < bestD then
+                                    best, bestD = c, d
+                                end
+                            end
+                        end
+                        if best then
+                            candyIgnored[best] = true
+                        end
+                    end
+                end
+            end
+        end))
+    end
+end)
+
+-- Loop principal dos doces: teleporta o CARRO pros doces
+task.spawn(function()
+    while not stopped and Gui.Parent do
+        task.wait(0.2)
+
+        local char = LP.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+        local folder = workspace:FindFirstChild("SeasonalPickups")
+        candyInfo.Text = folder and tostring(#folder:GetChildren()) or "-"
+
+        if candyOn and not candyBusy and hrp and hum and hum.Health > 0 then
+            if LP:GetAttribute("DragState") == nil then
+                local car = findCar()
+
+                if car then
+                    local pos = car:GetPivot().Position
+                    local c = candyNearestAt(pos)
+
+                    if c then
+                        local part = getCandyPart(c)
+
+                        if part then
+                            candyBusy = true
+                            candyVisits[c] = (candyVisits[c] or 0) + 1
+
+                            if candyVisits[c] > 8 then
+                                candyIgnored[c] = true
+                                log("Doce ignorado (não coletou): " .. c.Name)
+                            else
+                                tryFirePrompts(c)
+
+                                local pivot = car:GetPivot()
+                                local rot = pivot - pivot.Position
+                                local targetCF = CFrame.new(part.Position + Vector3.new(0, 1.2, 0)) * rot
+
+                                log("TP carro -> doce: " .. c.Name)
+                                teleportCarTo(targetCF, 0.35)
+                            end
+
+                            task.wait(0.15)
+                            candyBusy = false
+                        end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+addToggle(Evento, "Auto Doces (carro)", false, function(v)
+    candyOn = v
+
+    if v then
+        armedQueue = false
+        setThrottle(false)
+        log("Auto doces (carro): ligado")
+    else
+        log("Auto doces (carro): desligado")
+    end
+end)
+
+----------------------------------------------------------------------
+-- BOTÕES DA INTERFACE
+----------------------------------------------------------------------
+
+addToggle(Home, "Auto Corrida", false, function(v)
+    ON = v
+
+    if v then
+        log("Farm ligado")
+
+        armedQueue = true
+        tryArmedQueue()
+
+        if armedQueue then
+            log("Farm armado: entre no carro pra ir pra fila")
+        end
+
+        onDragState()
+    else
+        armedQueue = false
+        setThrottle(false)
+        log("Farm desligado")
+    end
+end)
+
+local distRow = row(Home, 50)
+local distBtns = {}
+
+local function selectDist(name)
+    distName = name
+
+    for n, b in pairs(distBtns) do
+        b.BackgroundColor3 = n == name and Theme.Accent or Theme.Stroke
+    end
+
+    log("Distância: " .. name)
+end
+
+local function distBtn(text, name, x)
+    local b = make("TextButton", {
+        Text = text,
+        Font = Enum.Font.GothamBold,
+        TextSize = 14,
+        TextColor3 = Color3.new(1, 1, 1),
+        BackgroundColor3 = Theme.Stroke,
+        Size = UDim2.new(0.5, -10, 0, 36),
+        Position = UDim2.new(x, x == 0 and 8 or 2, 0.5, -18),
+        AutoButtonColor = false,
+        BorderSizePixel = 0,
+    }, distRow)
+
+    round(b, 8)
+
+    track(b.MouseButton1Click:Connect(function()
+        selectDist(name)
+    end))
+
+    distBtns[name] = b
+end
+
+distBtn("201m", "Distance201", 0)
+distBtn("402m", "Distance402", 0.5)
+selectDist(distName)
+
+----------------------------------------------------------------------
+-- ATUALIZAÇÃO DE STATUS
+----------------------------------------------------------------------
+
+local frames = 0
+local t0fps = os.clock()
+
+track(RunService.RenderStepped:Connect(function()
+    frames += 1
+
+    local now = os.clock()
+
+    if now - t0fps >= 1 then
+        if fpsLbl then
+            fpsLbl.Text = tostring(frames)
+        end
+
+        frames = 0
+        t0fps = now
+
+        local okp, ping = pcall(function()
+            return math.floor(
+                Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+            )
+        end)
+
+        if pingLbl then
+            pingLbl.Text = okp and (ping .. " ms") or "-"
+        end
+
+        if playersLbl then
+            playersLbl.Text = #Players:GetPlayers()
+                .. "/" .. Players.MaxPlayers
+        end
+    end
+end))
+
+----------------------------------------------------------------------
+-- BOTÃO FLUTUANTE
+----------------------------------------------------------------------
+
+selectTab("Corrida")
+
+local Fab = make("TextButton", {
+    Text = "M",
+    Font = Enum.Font.GothamBold,
+    TextSize = 20,
+    TextColor3 = Color3.new(1, 1, 1),
+    BackgroundColor3 = Theme.Accent,
+    Size = UDim2.fromOffset(52, 52),
+    Position = UDim2.new(0, 16, 0.5, -26),
+    AutoButtonColor = false,
+    BorderSizePixel = 0,
+}, Gui)
+
+round(Fab, 26)
+outline(Fab, Color3.new(1, 1, 1), 2).Transparency = 0.7
+
+makeDraggable(Fab, Fab)
+
+local downPos
+
+track(Fab.InputBegan:Connect(function(i)
+    if isPress(i) then
+        downPos = i.Position
+    end
+end))
+
+track(Fab.InputEnded:Connect(function(i)
+    if isPress(i) and downPos
+        and (i.Position - downPos).Magnitude < 8 then
+
+        Main.Visible = not Main.Visible
+    end
+end))
+
+local cam = workspace.CurrentCamera
+
+if cam then
+    track(cam:GetPropertyChangedSignal("ViewportSize"):Connect(fit))
+end
+
+----------------------------------------------------------------------
+-- DESCARREGAR
+----------------------------------------------------------------------
+
+local function Stop()
+    stopped = true
+    ON = false
+    candyOn = false
+    candyBusy = false
+    setThrottle(false)
+
+    local c = findCar()
+    local root = c and (c.PrimaryPart
+        or c:FindFirstChildWhichIsA("BasePart", true))
+
+    if root then
+        pcall(function()
+            root.Anchored = false
+        end)
+    end
+
+    local char = LP.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if hrp then
+        pcall(function()
+            hrp.Anchored = false
+        end)
+    end
+
+    for _, conn in ipairs(conns) do
+        pcall(function()
+            conn:Disconnect()
+        end)
+    end
+
+    table.clear(conns)
+
+    pcall(function()
+        Gui:Destroy()
+    end)
+
+    genv.ArrancadaFarmStop = nil
+end
+
+genv.ArrancadaFarmStop = Stop
+
+----------------------------------------------------------------------
+-- INICIALIZAÇÃO
+----------------------------------------------------------------------
+
+track(LP:GetAttributeChangedSignal("Cash"):Connect(function()
+    log("Cash = " .. tostring(LP:GetAttribute("Cash")))
+end))
+
+if LP:GetAttribute("DragState") == "Queued" then
+    saveQueue("ao carregar")
+end
+
+local welcome = make("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0),
+    Position = UDim2.new(0.5, 0, 0, 16),
+    Size = UDim2.fromOffset(320, 52),
+    BackgroundColor3 = Theme.Panel,
+    BorderSizePixel = 0,
+    ZIndex = 50,
+}, Gui)
+
+round(welcome, 10)
+outline(welcome, Theme.Accent, 1.5)
+
+make("TextLabel", {
+    Text = "ARRANCADA 2X",
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    TextColor3 = Theme.Text,
+    BackgroundTransparency = 1,
+    Position = UDim2.new(0, 0, 0, 6),
+    Size = UDim2.new(1, 0, 0, 20),
+    ZIndex = 51,
+}, welcome)
+
+make("TextLabel", {
+    Text = "Bem-vindo, " .. LP.DisplayName .. "  ·  by Miguel",
+    Font = Enum.Font.GothamMedium,
+    TextSize = 11,
+    TextColor3 = Theme.Muted,
+    BackgroundTransparency = 1,
+    Position = UDim2.new(0, 0, 0, 26),
+    Size = UDim2.new(1, 0, 0, 18),
+    ZIndex = 51,
+}, welcome)
+
+task.delay(3, function()
+    if welcome.Parent then
+        welcome:Destroy()
+    end
+end)
+
+log("Script carregado")
+setStatus("Parado")
